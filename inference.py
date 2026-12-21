@@ -4,6 +4,7 @@ import torch.nn as nn
 import torch
 import os
 import cv2 as cv
+import time
 #------------------------------
 
 
@@ -145,7 +146,7 @@ class PreprocessPredict:
 
 model_container = ModelLoader(tlm_adrs=r"./traffic_light_phase/extra_trees_traffic_light.joblib",
                               ntm_adrs=r"./no_turn_phase/nt_sign_best.pth",
-                              odm_adrs=r"./model_results/yolo26s_tuned/weights/best.pt")
+                              odm_adrs=r"./model_results/yolo26n_100Epoch/weights/best_openvino_model")
 
 predictor = PreprocessPredict()
 
@@ -164,12 +165,14 @@ video_files = os.listdir(path)
 
 
 
-video_path = r"C:\Users\Administrator\Desktop\street data\videos\5.mp4"
+video_path = r"C:\Users\Administrator\Desktop\street data\videos\6.mp4"
 results = ODM(video_path, stream=True, conf=0.25, verbose=False, iou=0.6)
 
 traffic_light_show = False
 no_turn_show = False
 
+print("Start...")
+start = time.perf_counter()
 for result in results:
     frame = result.orig_img
     classes = result.boxes.cls.numpy().astype(int)
@@ -213,6 +216,8 @@ for result in results:
         break
 
 cv.destroyAllWindows()
+end = time.perf_counter()
+print("consumed time: ", end - start)
 
 
 
