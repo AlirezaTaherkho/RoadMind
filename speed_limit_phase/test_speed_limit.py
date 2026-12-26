@@ -7,7 +7,7 @@ import time
 
 
 
-model = YOLO(r"C:\Users\Administrator\Desktop\New folder (3)\model_result\weights\best.onnx")
+model = YOLO(r"C:\Users\Administrator\Desktop\street data\project\speed_limit_phase\weights\best_openvino_model")
 def yolo_evaluation(model):
     def show_names_format(metrics):
         text = ""

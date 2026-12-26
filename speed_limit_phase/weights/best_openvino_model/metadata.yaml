@@ -1,0 +1,33 @@
+description: Ultralytics YOLO26n model trained on /content/drive/MyDrive/speed_limit.v1i.yolo26/data.yaml
+author: Ultralytics
+date: '2026-12-26T21:34:34.974604+03:30'
+version: 8.4.163
+license: AGPL-3.0 License (https://ultralytics.com/license)
+docs: https://docs.ultralytics.com
+stride: 32
+task: detect
+head: Detect
+batch: 1
+imgsz:
+- 128
+- 128
+names:
+  0: '0'
+  1: '1'
+  2: '2'
+  3: '3'
+  4: '4'
+  5: '5'
+  6: '6'
+  7: '7'
+  8: '8'
+  9: '9'
+args:
+  data: null
+  batch: 1
+  fraction: 1.0
+  quantize: 16
+  nms: null
+  dynamic: false
+channels: 3
+end2end: false

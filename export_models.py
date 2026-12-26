@@ -1,13 +1,28 @@
+"""
+Run ONCE (from the project folder, in your normal Python environment) to convert
+the models that C++ cannot read directly into ONNX:
+
+    pip install skl2onnx onnx
+    python export_models.py
+"""
 import joblib
 import torch
 import torch.nn as nn
 from skl2onnx import convert_sklearn
 from skl2onnx.common.data_types import FloatTensorType
+from ultralytics import YOLO
 
 TL_JOBLIB = r"./traffic_light_phase/extra_trees_traffic_light.joblib"
 TL_ONNX = r"./traffic_light_phase/extra_trees_traffic_light.onnx"
 NT_PTH = r"./no_turn_phase/nt_sign_best.pth"
 NT_ONNX = r"./no_turn_phase/nt_sign_best.onnx"
+
+# (path of the .pt file, imgsz) -> best.onnx is saved next to the .pt file.
+# Use the same imgsz you used for the OpenVINO export.
+YOLO_EXPORTS = [
+    (r"./model_results/yolo26n_tuned/best.pt", 320),   # object detector (imgsz=320 in your code)
+    (r"./speed_limit_phase/weights/best.pt", 128),     # speed-limit digit detector
+]
 
 
 # ---------------------------------------------------------------- traffic light
@@ -64,3 +79,9 @@ torch.onnx.export(
     dynamo=False,  # classic exporter, no extra packages needed (torch >= 2.5)
 )
 print("saved", NT_ONNX)
+
+
+# ------------------------------------------------------- YOLO models (OpenVINO -> ONNX)
+for pt_path, imgsz in YOLO_EXPORTS:
+    out = YOLO(pt_path).export(format="onnx", imgsz=imgsz)
+    print("saved", out)

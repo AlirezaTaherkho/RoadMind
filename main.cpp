@@ -1,6 +1,7 @@
 // main.cpp  -  C++ port of the Python street-video pipeline
 //   YOLO (ONNX)  ->  traffic-light classifier (ExtraTrees, ONNX)
 //                ->  no-turn multi-label classifier (CNN, ONNX)
+//                ->  speed-limit digit detector (YOLO, ONNX)
 //
 // Build: see CMakeLists.txt     Run: street_detector.exe [video_path] [--cuda]
 
@@ -16,6 +17,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -88,9 +90,9 @@ struct TrafficLightModel {
 class ModelLoader {
 public:
     ModelLoader(Ort::Env& env, std::string tlm_adrs, std::string ntm_adrs, std::string odm_adrs,
-                bool use_cuda)
+                std::string slm_adrs, bool use_cuda)
         : env_(env), tlm_adrs_(std::move(tlm_adrs)), ntm_adrs_(std::move(ntm_adrs)),
-          odm_adrs_(std::move(odm_adrs)), use_cuda_(use_cuda) {}
+          odm_adrs_(std::move(odm_adrs)), slm_adrs_(std::move(slm_adrs)), use_cuda_(use_cuda) {}
 
     std::unique_ptr<OnnxModel> object_detection_model() {
         return std::make_unique<OnnxModel>(env_, odm_adrs_, use_cuda_);
@@ -108,13 +110,17 @@ public:
         return tl;
     }
 
+    std::unique_ptr<OnnxModel> speed_limit_model() {
+        return std::make_unique<OnnxModel>(env_, slm_adrs_, use_cuda_);
+    }
+
     std::unique_ptr<OnnxModel> no_turn_model() {
         return std::make_unique<OnnxModel>(env_, ntm_adrs_, use_cuda_);
     }
 
 private:
     Ort::Env& env_;
-    std::string tlm_adrs_, ntm_adrs_, odm_adrs_;
+    std::string tlm_adrs_, ntm_adrs_, odm_adrs_, slm_adrs_;
     bool use_cuda_;
 };
 
@@ -127,14 +133,43 @@ struct Detection {
     int cls;
 };
 
+// Greedy per-class NMS (own implementation, no dependency on cv::dnn::NMSBoxes*).
+// Returns the indices of the kept boxes, sorted by score (high -> low).
+static std::vector<int> nms_per_class(const std::vector<cv::Rect2f>& boxes,
+                                      const std::vector<float>& scores,
+                                      const std::vector<int>& ids, float iou_thr) {
+    std::vector<int> order(boxes.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](int a, int b) { return scores[a] > scores[b]; });
+
+    std::vector<char> removed(boxes.size(), 0);
+    std::vector<int> keep;
+    for (size_t oi = 0; oi < order.size(); ++oi) {
+        const int i = order[oi];
+        if (removed[i]) continue;
+        keep.push_back(i);
+        for (size_t oj = oi + 1; oj < order.size(); ++oj) {
+            const int j = order[oj];
+            if (removed[j] || ids[j] != ids[i]) continue;
+            const float inter = (boxes[i] & boxes[j]).area();
+            const float uni = boxes[i].area() + boxes[j].area() - inter;
+            if (uni > 0.f && inter / uni > iou_thr) removed[j] = 1;
+        }
+    }
+    return keep;
+}
+
 class YoloDetector {
 public:
-    explicit YoloDetector(OnnxModel& model) : model_(model) {
+    // default_imgsz is only used if the ONNX model has a dynamic input size
+    explicit YoloDetector(OnnxModel& model, int64_t default_imgsz = 640) : model_(model) {
         auto s = model_.input_shape();  // [1,3,H,W]
-        in_h_ = (s.size() == 4 && s[2] > 0) ? s[2] : 640;
-        in_w_ = (s.size() == 4 && s[3] > 0) ? s[3] : 640;
+        in_h_ = (s.size() == 4 && s[2] > 0) ? s[2] : default_imgsz;
+        in_w_ = (s.size() == 4 && s[3] > 0) ? s[3] : default_imgsz;
     }
 
+    // Returned detections are sorted by confidence (high -> low), like ultralytics.
     std::vector<Detection> detect(const cv::Mat& frame, float conf_thr, float iou_thr) {
         // ---- letterbox (same as ultralytics: keep ratio, centered, gray 114 padding)
         const float r = std::min(static_cast<float>(in_h_) / frame.rows,
@@ -188,7 +223,7 @@ public:
             // Classic export: [1, 4+nc, N] = cx,cy,w,h,class scores...  (needs NMS)
             const int64_t C = oshape[1], N = oshape[2];
             const int nc = static_cast<int>(C - 4);
-            std::vector<cv::Rect> boxes;
+            std::vector<cv::Rect2f> boxes;
             std::vector<float> scores;
             std::vector<int> ids;
             for (int64_t i = 0; i < N; ++i) {
@@ -200,22 +235,21 @@ public:
                 }
                 if (best_s < conf_thr) continue;
                 float cx = out[i], cy = out[N + i], w = out[2 * N + i], h = out[3 * N + i];
-                boxes.emplace_back(static_cast<int>(cx - w / 2), static_cast<int>(cy - h / 2),
-                                   static_cast<int>(w), static_cast<int>(h));
+                boxes.emplace_back(cx - w / 2, cy - h / 2, w, h);
                 scores.push_back(best_s);
                 ids.push_back(best);
             }
-            std::vector<int> keep;
-            cv::dnn::NMSBoxesBatched(boxes, scores, ids, conf_thr, iou_thr, keep);  // per-class NMS
+            const std::vector<int> keep = nms_per_class(boxes, scores, ids, iou_thr);
             for (int k : keep) {
-                const cv::Rect& b = boxes[k];
-                add(static_cast<float>(b.x), static_cast<float>(b.y),
-                    static_cast<float>(b.x + b.width), static_cast<float>(b.y + b.height),
-                    scores[k], ids[k]);
+                const cv::Rect2f& b = boxes[k];
+                add(b.x, b.y, b.x + b.width, b.y + b.height, scores[k], ids[k]);
             }
         } else {
             throw std::runtime_error("Unexpected YOLO output shape");
         }
+
+        std::stable_sort(dets.begin(), dets.end(),
+                         [](const Detection& a, const Detection& b) { return a.conf > b.conf; });
         return dets;
     }
 
@@ -275,9 +309,38 @@ public:
         }
         return found.empty() ? "none" : found;
     }
+
+    static std::string sl_predictor(const cv::Mat& image, YoloDetector& model, int image_size = 128) {
+        cv::Mat resized;
+        cv::resize(image, resized, cv::Size(image_size, image_size));
+        // ultralytics predict() defaults: iou = 0.7
+        const auto dets = model.detect(resized, 0.25f, 0.7f);
+
+        // num = num[::-1]  ->  join the class ids in reversed (confidence) order
+        std::string sign;
+        for (auto it = dets.rbegin(); it != dets.rend(); ++it) sign += std::to_string(it->cls);
+        return sign;
+    }
 };
 
 // ---------------------------------------------------------------------------
+// One distinct color (BGR) per class, used for both the box and its label.
+static cv::Scalar color_for(int cls) {
+    static const std::array<cv::Scalar, 9> palette{{
+        cv::Scalar(0, 165, 255),    // 0 bus: orange
+        cv::Scalar(0, 255, 0),      // 1 car: green
+        cv::Scalar(255, 255, 0),    // 2 crosswalk: cyan
+        cv::Scalar(255, 0, 255),    // 3 motorcycle: magenta
+        cv::Scalar(0, 0, 255),      // 4 no turn: red
+        cv::Scalar(0, 255, 255),    // 5 speed limit sign: yellow
+        cv::Scalar(255, 128, 0),    // 6 stop sign: azure blue
+        cv::Scalar(203, 192, 255),  // 7 traffic light: pink
+        cv::Scalar(255, 255, 255),  // 8 truck: white
+    }};
+    if (cls >= 0 && cls < static_cast<int>(palette.size())) return palette[static_cast<size_t>(cls)];
+    return cv::Scalar(200, 200, 200);  // unknown class: gray
+}
+
 int main(int argc, char** argv) {
     std::string video_path = R"(C:\Users\Administrator\Desktop\street data\videos\6.mp4)";
     bool use_cuda = false;
@@ -293,13 +356,16 @@ int main(int argc, char** argv) {
             env,
             R"(./traffic_light_phase/extra_trees_traffic_light.onnx)",
             R"(./no_turn_phase/nt_sign_best.onnx)",
-            R"(./model_results/yolo26n_100Epoch/weights/best.onnx)",
+            R"(./model_results/yolo26n_tuned/best.onnx)",
+            R"(./speed_limit_phase/weights/best.onnx)",
             use_cuda);
 
         auto ODM = model_container.object_detection_model();
         auto TL = model_container.traffic_light_model();
         auto NTM = model_container.no_turn_model();
-        YoloDetector detector(*ODM);
+        auto SLM = model_container.speed_limit_model();
+        YoloDetector detector(*ODM, 320);   // imgsz=320
+        YoloDetector sl_detector(*SLM);
 
         const std::map<int, std::string> NAMES = {
             {0, "bus"},       {1, "car"},           {2, "crosswalk"},
@@ -319,9 +385,15 @@ int main(int argc, char** argv) {
         std::cout << "Start...\n";
         const auto start = std::chrono::steady_clock::now();
 
+        int jump = 0;
         cv::Mat frame;
         while (cap.read(frame)) {
             const auto dets = detector.detect(frame, 0.25f, 0.6f);
+
+            if (jump) {
+                --jump;
+                continue;
+            }
 
             for (const auto& d : dets) {
                 if (d.conf <= 0.5f) continue;
@@ -334,15 +406,26 @@ int main(int argc, char** argv) {
                 auto it = NAMES.find(d.cls);
                 std::string label = (it != NAMES.end()) ? it->second : std::to_string(d.cls);
 
-                if (d.cls == 7)
+                if (d.cls == 7) {
                     label = "traffic light: " +
                             PreprocessPredict::tl_predictor(crop, *TL.model, TL.image_size);
-                else if (d.cls == 4)
+                    jump += 1;
+                }
+                
+                if (d.cls == 4) {
                     label = "no turn: " + PreprocessPredict::nt_predictor(crop, *NTM);
+                    jump += 1;
+                }
 
-                cv::rectangle(frame, cv::Point(x1, y1), cv::Point(x2, y2), cv::Scalar(0, 255, 0), 2);
+                if (d.cls == 5) {
+                    label = PreprocessPredict::sl_predictor(crop, sl_detector);
+                    jump += 1;
+                }
+
+                const cv::Scalar color = color_for(d.cls);
+                cv::rectangle(frame, cv::Point(x1, y1), cv::Point(x2, y2), color, 2);
                 cv::putText(frame, label, cv::Point(x1, std::max(y1 - 8, 18)),
-                            cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(0, 255, 0), 2);
+                            cv::FONT_HERSHEY_SIMPLEX, 1, color, 2);
             }
 
             cv::imshow("Annotated Video", frame);

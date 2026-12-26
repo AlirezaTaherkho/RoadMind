@@ -8,10 +8,11 @@ import time
 
 
 class ModelLoader:
-    def __init__(self, tlm_adrs, ntm_adrs, odm_adrs):
+    def __init__(self, tlm_adrs, ntm_adrs, odm_adrs, slm_adrs):
         self.tlm_adrs = tlm_adrs
         self.ntm_adrs = ntm_adrs
         self.odm_adrs = odm_adrs
+        self.slm_adrs = slm_adrs
 
     def object_detection_model(self):
         return YOLO(self.odm_adrs, task="detect")
@@ -23,6 +24,9 @@ class ModelLoader:
             traffic_light_dict["classes"],
             traffic_light_dict["image_size"],
         )
+
+    def speed_limit_model(self):
+        return YOLO(self.slm_adrs, task="detect")
 
     def no_turn_model(self):
         global device
@@ -69,6 +73,7 @@ class PreprocessPredict:
         image = cv.cvtColor(image, cv.COLOR_BGR2HSV)
         image = (image.reshape(-1) / 255.0).reshape(1, -1)
         return classes[model.predict(image).item()] 
+    
 
     @staticmethod
     def nt_predictor(image, model, device):
@@ -84,17 +89,42 @@ class PreprocessPredict:
         labels = (prediction >= 0.5).cpu().tolist()[0]
         found = " ".join(name for name, enabled in zip(classes, labels) if enabled)
         return found or "none"
+    
+
+    @staticmethod
+    def sl_predictor(image, model, image_size=128):
+        image = cv.resize(image, (image_size, image_size))
+        results = model.predict(source=image, conf=0.25, verbose=False)
+
+        sign = ""
+        for r in results:
+            boxes = r.boxes
+            if boxes is not None:
+                num = boxes.cls.cpu().numpy().astype(int)
+        num = num[::-1]
+        sign = "".join(str(n) for n in num)
+
+        return sign
+
+            
+
+
+
 
 
 model_container = ModelLoader(
     tlm_adrs=r"./traffic_light_phase/extra_trees_traffic_light.joblib",
     ntm_adrs=r"./no_turn_phase/nt_sign_best.pth",
-    odm_adrs=r"./model_results/yolo26n_100Epoch/weights/best.onnx",
+    odm_adrs=r"./model_results/yolo26n_tuned/best_openvino_model",
+    slm_adrs=r"./speed_limit_phase/weights/best_openvino_model",
 )
 predictor = PreprocessPredict()
+
+
 ODM = model_container.object_detection_model()
 TLM, TLCLS, TLIMSZ = model_container.traffic_light_model()
 NTM = model_container.no_turn_model()
+SLM = model_container.speed_limit_model()
 
 NAMES = {
     0: "bus", 1: "car", 2: "crosswalk", 3: "motorcycle",
@@ -102,13 +132,19 @@ NAMES = {
     7: "traffic light", 8: "truck",
 }
 
-video_path = r"C:\Users\Administrator\Desktop\street data\videos\6.mp4"
+
+
+video_path = r"C:\Users\Administrator\Desktop\street data\videos\3.mp4"
 cv.setNumThreads(min(4, os.cpu_count() or 1))
-results = ODM(video_path, stream=True, conf=0.25, verbose=False, iou=0.6)
+results = ODM(video_path, stream=True, conf=0.25, verbose=False, iou=0.6, imgsz=320)
 
 print("Start...")
 start = time.perf_counter()
+jump = 0
 for result in results:
+    if jump:
+        jump -= 1
+        continue
     frame = result.orig_img
     boxes = result.boxes
     if boxes is not None:
@@ -131,11 +167,19 @@ for result in results:
 
             if cls == 7:
                 label = f"traffic light: {predictor.tl_predictor(crop, TLM, TLIMSZ)}"
-            elif cls == 4:
+                jump += 1
+
+            if cls == 4:
                 label = f"no turn: {predictor.nt_predictor(crop, NTM, device)}"
+                jump += 1
+
+            if cls == 5:
+                label = predictor.sl_predictor(crop, SLM)
+                jump += 1                
+                
 
             cv.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            cv.putText(frame, label, (x1, max(y1 - 8, 18)), cv.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+            cv.putText(frame, label, (x1, max(y1 - 8, 18)), cv.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
 
     cv.imshow("Annotated Video", frame)
     if cv.waitKey(1) & 0xFF == ord("q"):
